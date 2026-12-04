@@ -31,7 +31,8 @@ RESUME_SETTINGS = (
     "initialization", "epochs", "learning_rate", "weight_decay", "dropout", "scheduler",
     "warmup_ratio", "seed",
 )
-# Share of steps spent increasing the learning rate, unless --warmup-ratio is given.
+# Share of steps spent increasing the learning rate, unless --warmup-ratio is given: the original
+# BERT fine-tuning value for linear, PyTorch's OneCycleLR default for onecycle (reasons in PROJECT2.md).
 DEFAULT_WARMUP_RATIO = {"linear": 0.1, "onecycle": 0.3}
 # bert-base-cased's own dropout probability; run names mention dropout only when it differs.
 DEFAULT_DROPOUT = 0.1
@@ -66,8 +67,8 @@ def describe_run(args: argparse.Namespace) -> tuple[str, str]:
     """Return a W&B display name and a file-system-safe directory name.
 
     Only the settings that differ between Project 2 runs appear; shared ones
-    (architecture, epochs, batch size) are in the run configuration. Dropout
-    appears only when it differs from BERT's default, so earlier names stay valid.
+    (architecture, batch size) are in the run configuration. Dropout and epochs
+    appear only when they differ from the defaults, so earlier names stay valid.
     """
     learning_rate = format_learning_rate(args.learning_rate)
     initialization = "random init" if args.initialization == "random" else "pretrained"
@@ -76,6 +77,9 @@ def describe_run(args: argparse.Namespace) -> tuple[str, str]:
     if args.dropout != DEFAULT_DROPOUT:
         display_parts.append(f"dropout {args.dropout:g}")
         directory_parts.append(f"dropout{args.dropout:g}")
+    if args.epochs != 10:
+        display_parts.append(f"{args.epochs} epochs")
+        directory_parts.append(f"{args.epochs}epochs")
     display_parts.append(f"seed {args.seed}")
     directory_parts.append(f"seed{args.seed}")
     return " | ".join(display_parts), "_".join(directory_parts)
