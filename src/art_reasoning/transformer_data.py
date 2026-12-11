@@ -13,8 +13,13 @@ class CandidateDataset(Dataset):
     """Keep two unpadded candidates and one zero-based label per example."""
 
     def __init__(
-        self, examples, tokenizer: PreTrainedTokenizerBase, max_length: int = 512
+        self, examples, tokenizer: PreTrainedTokenizerBase, max_length: int = 512,
+        occluded: tuple[str, ...] = (),
     ) -> None:
+        """`occluded` lists observation fields to remove (occlusion ablation at evaluation)."""
+        unknown = set(occluded) - {"observation_1", "observation_2"}
+        if unknown:
+            raise ValueError(f"Only observations can be occluded, not {sorted(unknown)}")
         self.examples = []
         for index, example in enumerate(examples):
             if example["label"] not in (1, 2):
@@ -24,9 +29,12 @@ class CandidateDataset(Dataset):
                 for field in TEXT_FIELDS
             ):
                 raise ValueError(f"Example {index}: text fields must be nonempty strings")
+            # An occluded observation becomes empty text, so its segment keeps only the
+            # special tokens: without O1 a candidate is "[CLS] [SEP] h O2 [SEP]".
+            text = {field: "" if field in occluded else example[field] for field in TEXT_FIELDS}
             encoded = tokenizer(
-                [example["observation_1"]] * 2,
-                [example[f"hypothesis_{choice}"] + " " + example["observation_2"]
+                [text["observation_1"]] * 2,
+                [(text[f"hypothesis_{choice}"] + " " + text["observation_2"]).strip()
                  for choice in (1, 2)],
                 add_special_tokens=True,
                 truncation=False,

@@ -19,12 +19,23 @@ from src.art_reasoning.models.bert_candidate_scorer import BertCandidateScorer
 from src.art_reasoning.transformer_data import CandidateCollator, CandidateDataset
 
 
+# Occlusion ablation: which observations are removed from every candidate at evaluation time.
+OCCLUSIONS = {
+    "none": (),
+    "observation_1": ("observation_1",),
+    "observation_2": ("observation_2",),
+    "observations": ("observation_1", "observation_2"),
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--split", choices=("train", "validation", "test"), default="validation")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
+    parser.add_argument("--occlude", choices=tuple(OCCLUSIONS), default="none",
+                        help="Remove observations from the input (occlusion ablation)")
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("batch size must be positive")
@@ -38,7 +49,8 @@ def main() -> None:
     model.load_state_dict(saved["model_state"])
     model.to(device).eval()
     raw = load_dataset(DATASET_NAME, split=args.split)
-    data = CandidateDataset(raw, tokenizer, model.encoder.config.max_position_embeddings)
+    data = CandidateDataset(raw, tokenizer, model.encoder.config.max_position_embeddings,
+                            occluded=OCCLUSIONS[args.occlude])
     loader = DataLoader(data, batch_size=args.batch_size, collate_fn=CandidateCollator(tokenizer))
     confusion = torch.zeros(2, 2, dtype=torch.long)
     loss_sum = correct = count = 0
@@ -68,7 +80,8 @@ def main() -> None:
     with args.checkpoint.open("rb") as stream:
         checkpoint_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     metrics = {
-        "split": args.split, "examples": count, "correct": correct,
+        "split": args.split, "occluded": list(OCCLUSIONS[args.occlude]),
+        "examples": count, "correct": correct,
         "accuracy": correct / count, "loss": loss_sum / count,
         "confusion_matrix": confusion.tolist(),
         "confusion_matrix_labels": [1, 2], "confusion_matrix_axes": "rows=true, columns=predicted",
@@ -80,8 +93,10 @@ def main() -> None:
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "inference_seconds": perf_counter() - started,
     }
-    (run_dir / f"{args.split}_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    with (run_dir / f"{args.split}_predictions.jsonl").open("w") as stream:
+    # Occlusion runs get their own files, so the full-input results are never overwritten.
+    prefix = args.split if args.occlude == "none" else f"{args.split}_without-{args.occlude}"
+    (run_dir / f"{prefix}_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    with (run_dir / f"{prefix}_predictions.jsonl").open("w") as stream:
         for prediction in predictions:
             stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")
     print(json.dumps(metrics, indent=2))
