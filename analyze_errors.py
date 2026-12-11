@@ -16,6 +16,8 @@ import re
 
 WORD = re.compile(r"[a-z0-9']+")
 CONFIDENCE_BINS = (0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+# Jaccard word overlap between the two hypotheses; high overlap means they differ in only a few words.
+SIMILARITY_BINS = (0.0, 0.25, 0.5, 0.75, 1.0)
 EXAMPLE_SEED = 0
 
 
@@ -112,6 +114,24 @@ def cue_table(examples: list[dict], models: dict[str, list[dict]]) -> list[dict]
     return rows
 
 
+def hypothesis_similarity(example: dict) -> float:
+    first, second = words(example["hypothesis_1"]), words(example["hypothesis_2"])
+    return len(first & second) / len(first | second)
+
+
+def similarity_table(examples: list[dict], models: dict[str, list[dict]]) -> list[dict]:
+    """Accuracy per model by how similar the two hypotheses are."""
+    similarities = [hypothesis_similarity(example) for example in examples]
+    rows = []
+    for low, high in zip(SIMILARITY_BINS, SIMILARITY_BINS[1:]):
+        members = [i for i, value in enumerate(similarities)
+                   if low <= value < high or (high == 1.0 and value == 1.0)]
+        rows.append({"bin": f"{low:.2f}-{high:.2f}", "examples": len(members), "accuracy": {
+            name: sum(records[i]["predicted_label"] == records[i]["label"] for i in members) / len(members)
+            if members else None for name, records in models.items()}})
+    return rows
+
+
 def confidence_table(records: list[dict]) -> list[dict]:
     rows = []
     for low, high in zip(CONFIDENCE_BINS, CONFIDENCE_BINS[1:]):
@@ -162,7 +182,7 @@ def select_examples(examples: list[dict], models: dict[str, list[dict]], per_gro
 
 
 def write_report(split: str, sources: dict[str, Path], metrics: dict, agreements: dict,
-                 cues: list[dict], confidences: dict, examples: list[dict],
+                 cues: list[dict], similarities: list[dict], confidences: dict, examples: list[dict],
                  models: dict[str, list[dict]], selected: dict[str, list[int]]) -> str:
     names = list(models)
     lines = [f"# Error analysis: {split} split", "", "Sources:", ""]
@@ -197,6 +217,14 @@ def write_report(split: str, sources: dict[str, Path], metrics: dict, agreements
             lines.append(f"| {row['cue']} | {row['cue_accuracy']:.3f} | {row['ties']} | {name} | "
                          f"{values['follows_cue']:.1%} | {values['accuracy_when_cue_right']:.3f} | "
                          f"{values['accuracy_when_cue_wrong']:.3f} |")
+    lines += ["", "## Accuracy by similarity of the two hypotheses", "",
+              "Jaccard overlap of the lower-cased word sets of hypothesis 1 and 2; "
+              "high values mean the hypotheses differ in only a few words.", "",
+              "| Similarity | Examples | " + " | ".join(names) + " |",
+              "| --- | --- |" + " --- |" * len(names)]
+    for row in similarities:
+        cells = [f"{row['accuracy'][name]:.3f}" if row["examples"] else "-" for name in names]
+        lines.append(f"| {row['bin']} | {row['examples']} | " + " | ".join(cells) + " |")
     if confidences:
         lines += ["", "## Accuracy by confidence (probability of the predicted hypothesis)", "",
                   "| Model | " + " | ".join(row["bin"] for row in next(iter(confidences.values()))) + " |",
@@ -236,6 +264,7 @@ def main() -> None:
     agreements = {(first, second): agreement(models[first], models[second])
                   for first, second in combinations(models, 2)}
     cues = cue_table(examples, models)
+    similarities = similarity_table(examples, models)
     confidences = {name: confidence_table(records) for name, records in models.items()
                    if "probabilities" in records[0]}
     selected = select_examples(examples, models, args.examples_per_group)
@@ -247,11 +276,13 @@ def main() -> None:
         "split": split, "sources": {name: str(path) for name, path in sources.items()},
         "metrics": metrics,
         "agreement": {f"{first} vs {second}": counts for (first, second), counts in agreements.items()},
-        "surface_cues": cues, "accuracy_by_confidence": confidences,
+        "surface_cues": cues, "accuracy_by_hypothesis_similarity": similarities,
+        "accuracy_by_confidence": confidences,
         "example_seed": EXAMPLE_SEED, "examples": selected,
     }
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    report = write_report(split, sources, metrics, agreements, cues, confidences, examples, models, selected)
+    report = write_report(split, sources, metrics, agreements, cues, similarities, confidences,
+                          examples, models, selected)
     (output_dir / "report.md").write_text(report)
     print(report)
     print(f"Written to {output_dir}")
