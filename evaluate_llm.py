@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -71,6 +72,8 @@ def ask_model(base_url: str, key: str, settings: dict, messages: list[dict]) -> 
         "model": settings["model"], "messages": messages,
         "temperature": settings["temperature"], "max_tokens": settings["max_tokens"],
     }
+    if settings["answer_logprobs"]:
+        payload.update(logprobs=True, top_logprobs=settings["answer_logprobs"])
     started = time.perf_counter()
     reply = request_json(f"{base_url}/chat/completions", key, payload,
                          timeout=settings["request_timeout_seconds"])
@@ -81,7 +84,33 @@ def ask_model(base_url: str, key: str, settings: dict, messages: list[dict]) -> 
         "served_model": reply.get("model"),
         "usage": reply.get("usage"),
         "latency_seconds": time.perf_counter() - started,
+        # Alternatives for the first generated token, the answer digit of a non-thinking reply.
+        "first_token_logprobs": ((choice.get("logprobs") or {}).get("content") or [{}])[0]
+                                .get("top_logprobs") if settings["answer_logprobs"] else None,
     }
+
+
+def swap_hypotheses(example: dict) -> dict:
+    """The same example with hypothesis 1 and 2 exchanged (position-bias analysis)."""
+    return {**example, "hypothesis_1": example["hypothesis_2"],
+            "hypothesis_2": example["hypothesis_1"]}
+
+
+def answer_probabilities(first_token_logprobs: list[dict] | None, swapped: bool) -> list[float] | None:
+    """P(hypothesis 1), P(hypothesis 2) in dataset order, normalized over the digits 1 and 2.
+
+    Used as a confidence score only; the prediction is still the generated answer.
+    """
+    digits = {}
+    for alternative in first_token_logprobs or []:
+        token = alternative["token"].strip()
+        if token in ("1", "2") and token not in digits:
+            digits[token] = math.exp(alternative["logprob"])
+    if not digits:
+        return None
+    total = sum(digits.values())
+    by_position = [digits.get("1", 0.0) / total, digits.get("2", 0.0) / total]
+    return by_position[::-1] if swapped else by_position
 
 
 def count_replies(records: list[dict], thinking: bool) -> dict:
@@ -179,6 +208,10 @@ def main() -> None:
     parser.add_argument("--limit", type=int, help="Only the first N examples (smoke checks)")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--swap-hypotheses", action="store_true",
+                        help="Present hypothesis 2 first (analysis of position bias)")
+    parser.add_argument("--answer-logprobs", type=int, metavar="K",
+                        help="Also request the top K alternatives of the answer token (confidence)")
     parser.add_argument("--max-tokens", type=int,
                         help="Output token limit; default 16, or 8192 for a -thinking model")
     parser.add_argument("--workers", type=int, default=4, help="Parallel API requests")
@@ -194,6 +227,8 @@ def main() -> None:
     if args.max_tokens is None:
         # One of the first 10 validation replies used 4,030 tokens; cut-off replies are invalid.
         args.max_tokens = 8192 if thinking else 16
+    if thinking and args.answer_logprobs:
+        parser.error("--answer-logprobs needs a non-thinking model: its first token is the answer")
     if thinking and args.prompt == "few_shot":
         parser.error("the thinking model is evaluated zero-shot (demonstrations contain no reasoning)")
     if args.prompt == "few_shot" and (args.shots < 2 or args.shots % 2):
@@ -220,10 +255,14 @@ def main() -> None:
     prompt_label = f"few-shot {shots}" if shots else "zero-shot"
     model_label = args.model.split("/")[-1]
     run_name = f"LLM | {model_label} | {prompt_label} | {args.split}"
+    run_name += " | swapped order" if args.swap_hypotheses else ""
+    run_name += " | answer probabilities" if args.answer_logprobs else ""
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output_dir = args.resume or args.output_dir or (
         Path("outputs/project2/llm")
-        / f"{args.prompt}{shots or ''}{'_thinking' if thinking else ''}_{args.split}_{timestamp}"
+        / (f"{args.prompt}{shots or ''}{'_thinking' if thinking else ''}"
+           f"{'_swapped' if args.swap_hypotheses else ''}{'_logprobs' if args.answer_logprobs else ''}"
+           f"_{args.split}_{timestamp}")
     )
     if not args.resume:
         output_dir.mkdir(parents=True, exist_ok=False)
@@ -241,6 +280,9 @@ def main() -> None:
         "answer_pattern": (THINKING_ANSWER_PATTERN if thinking else ANSWER_PATTERN).pattern,
         "answer_extraction": (f"last non-empty line after the last {THINKING_END} (whole reply "
                               "if absent)") if thinking else "whole reply",
+        # None for the standard runs, so runs from before these options can still be resumed.
+        "hypothesis_order": "swapped" if args.swap_hypotheses else None,
+        "answer_logprobs": args.answer_logprobs,
         "temperature": args.temperature, "max_tokens": args.max_tokens, "workers": args.workers,
         # A thinking reply near max_tokens takes about 2 minutes (about 70 tokens/s, 2026-12-03),
         # and a retry at temperature 0 repeats the same generation, so 120 s would always fail.
@@ -278,7 +320,8 @@ def main() -> None:
                 (output_dir / "responses.jsonl").open("a" if args.resume else "w") as responses:
             futures = [
                 pool.submit(ask_model, args.base_url, key, settings,
-                            build_messages(example, demonstrations, thinking))
+                            build_messages(swap_hypotheses(example) if args.swap_hypotheses
+                                           else example, demonstrations, thinking))
                 for example in pending
             ]
             try:
@@ -287,11 +330,18 @@ def main() -> None:
                     start=len(records),
                 ):
                     reply = future.result()
-                    predicted = parse_answer(reply["raw_response"], thinking)
+                    position = parse_answer(reply["raw_response"], thinking)
+                    # The answer names a position; with swapped order, position 1 is hypothesis 2.
+                    predicted = 3 - position if args.swap_hypotheses and position else position
                     record = {
                         "example_index": index, **dict(example), "predicted_label": predicted,
                         "correct": predicted == example["label"], **reply,
                     }
+                    if args.swap_hypotheses:
+                        record["answered_position"] = position
+                    if args.answer_logprobs:
+                        record["probabilities"] = answer_probabilities(
+                            reply["first_token_logprobs"], args.swap_hypotheses)
                     records.append(record)
                     responses.write(json.dumps(record) + "\n")
                     responses.flush()
