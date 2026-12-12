@@ -16,16 +16,7 @@ from transformers import AutoTokenizer, BertConfig, BertModel
 from src.art_reasoning.batching import select_device
 from src.art_reasoning.data import DATASET_NAME
 from src.art_reasoning.models.bert_candidate_scorer import BertCandidateScorer
-from src.art_reasoning.transformer_data import CandidateCollator, CandidateDataset
-
-
-# Occlusion ablation: which observations are removed from every candidate at evaluation time.
-OCCLUSIONS = {
-    "none": (),
-    "observation_1": ("observation_1",),
-    "observation_2": ("observation_2",),
-    "observations": ("observation_1", "observation_2"),
-}
+from src.art_reasoning.transformer_data import OCCLUSIONS, CandidateCollator, CandidateDataset
 
 
 def main() -> None:
@@ -34,12 +25,18 @@ def main() -> None:
     parser.add_argument("--split", choices=("train", "validation", "test"), default="validation")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
-    parser.add_argument("--occlude", choices=tuple(OCCLUSIONS), default="none",
-                        help="Remove observations from the input (occlusion ablation)")
+    parser.add_argument("--occlude", choices=tuple(OCCLUSIONS),
+                        help="Remove observations from the input (default: as in training)")
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("batch size must be positive")
     run_dir = args.checkpoint.parent
+    # Runs from before --occlude existed were trained on full input.
+    trained_occlude = json.loads((run_dir / "config.json").read_text()).get("occlude", "none")
+    occlude = args.occlude or trained_occlude
+    if trained_occlude != "none" and occlude != trained_occlude:
+        parser.error(f"this model was trained with --occlude {trained_occlude}; "
+                     "evaluate it on the same input")
     device = select_device() if args.device == "auto" else torch.device(args.device)
     saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     tokenizer = AutoTokenizer.from_pretrained(run_dir / "tokenizer", local_files_only=True)
@@ -50,7 +47,7 @@ def main() -> None:
     model.to(device).eval()
     raw = load_dataset(DATASET_NAME, split=args.split)
     data = CandidateDataset(raw, tokenizer, model.encoder.config.max_position_embeddings,
-                            occluded=OCCLUSIONS[args.occlude])
+                            occluded=OCCLUSIONS[occlude])
     loader = DataLoader(data, batch_size=args.batch_size, collate_fn=CandidateCollator(tokenizer))
     confusion = torch.zeros(2, 2, dtype=torch.long)
     loss_sum = correct = count = 0
@@ -80,7 +77,7 @@ def main() -> None:
     with args.checkpoint.open("rb") as stream:
         checkpoint_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     metrics = {
-        "split": args.split, "occluded": list(OCCLUSIONS[args.occlude]),
+        "split": args.split, "occluded": list(OCCLUSIONS[occlude]),
         "examples": count, "correct": correct,
         "accuracy": correct / count, "loss": loss_sum / count,
         "confusion_matrix": confusion.tolist(),
@@ -93,8 +90,9 @@ def main() -> None:
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "inference_seconds": perf_counter() - started,
     }
-    # Occlusion runs get their own files, so the full-input results are never overwritten.
-    prefix = args.split if args.occlude == "none" else f"{args.split}_without-{args.occlude}"
+    # Occlusion ablations get their own files, so the results on the training input are never
+    # overwritten. A hypothesis-only model evaluated on its own input writes the usual files.
+    prefix = args.split if occlude == trained_occlude else f"{args.split}_without-{occlude}"
     (run_dir / f"{prefix}_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     with (run_dir / f"{prefix}_predictions.jsonl").open("w") as stream:
         for prediction in predictions:

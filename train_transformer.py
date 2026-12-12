@@ -21,7 +21,7 @@ from src.art_reasoning.models.bert_candidate_scorer import (
 )
 from src.art_reasoning.tracking import TrackingConfig, run_details, start_run
 from src.art_reasoning.training import _save_checkpoint, run_epoch, seed_everything
-from src.art_reasoning.transformer_data import CandidateCollator, CandidateDataset
+from src.art_reasoning.transformer_data import OCCLUSIONS, CandidateCollator, CandidateDataset
 
 CHECKPOINT = "google-bert/bert-base-cased"
 REVISION = "cd5ef92a9fb2f889e972770a36d4ed042daf221e"
@@ -36,6 +36,8 @@ RESUME_SETTINGS = (
 DEFAULT_WARMUP_RATIO = {"linear": 0.1, "onecycle": 0.3}
 # bert-base-cased's own dropout probability; run names mention dropout only when it differs.
 DEFAULT_DROPOUT = 0.1
+OCCLUSION_NAMES = {"observation_1": "without O1", "observation_2": "without O2",
+                   "observations": "hypotheses only"}
 
 
 def build_scheduler(
@@ -80,6 +82,9 @@ def describe_run(args: argparse.Namespace) -> tuple[str, str]:
     if args.epochs != 10:
         display_parts.append(f"{args.epochs} epochs")
         directory_parts.append(f"{args.epochs}epochs")
+    if args.occlude != "none":
+        display_parts.append(OCCLUSION_NAMES[args.occlude])
+        directory_parts.append(f"without-{args.occlude}")
     display_parts.append(f"seed {args.seed}")
     directory_parts.append(f"seed{args.seed}")
     return " | ".join(display_parts), "_".join(directory_parts)
@@ -147,6 +152,9 @@ def main() -> None:
     parser.add_argument("--scheduler", choices=("linear", "onecycle"), default="linear")
     parser.add_argument("--warmup-ratio", type=float,
                         help="Share of steps rising to the peak (default: 0.1 linear, 0.3 onecycle)")
+    parser.add_argument("--occlude", choices=tuple(OCCLUSIONS), default="none",
+                        help="Remove observations from train and validation input "
+                             "('observations': hypothesis-only model)")
     parser.add_argument("--patience", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
@@ -179,6 +187,9 @@ def main() -> None:
         for name in RESUME_SETTINGS:
             if getattr(args, name) != resumed["settings"][name]:
                 parser.error(f"Resume requires the original --{name.replace('_', '-')}")
+        # Runs from before --occlude existed were trained on full input.
+        if args.occlude != resumed["settings"].get("occlude", "none"):
+            parser.error("Resume requires the original --occlude")
         if args.batch_size not in ("auto", resumed["settings"]["batch_size"]):
             parser.error("Resume requires the original --batch-size (or auto)")
     elif args.batch_size == "auto" and device.type not in ("cuda", "mps"):
@@ -201,7 +212,9 @@ def main() -> None:
     raw = load_art_dataset(include_test=False)
     collator = CandidateCollator(tokenizer)
     splits = {
-        name: CandidateDataset(raw[name], tokenizer, model.encoder.config.max_position_embeddings)
+        # The same input for training and for checkpoint selection on validation.
+        name: CandidateDataset(raw[name], tokenizer, model.encoder.config.max_position_embeddings,
+                               occluded=OCCLUSIONS[args.occlude])
         for name in ("train", "validation")
     }
     if resumed:

@@ -8,6 +8,15 @@ from transformers import PreTrainedTokenizerBase
 
 from .data import TEXT_FIELDS
 
+# Observations removed from every candidate: at evaluation (occlusion ablation) or also in
+# training (hypothesis-only model). "observations" leaves the hypotheses only.
+OCCLUSIONS = {
+    "none": (),
+    "observation_1": ("observation_1",),
+    "observation_2": ("observation_2",),
+    "observations": ("observation_1", "observation_2"),
+}
+
 
 class CandidateDataset(Dataset):
     """Keep two unpadded candidates and one zero-based label per example."""
