@@ -93,12 +93,15 @@ def main() -> None:
     records = combine(original, swapped)
     split = original_config["split"]
     run_name = original_config["run_name"].replace(" | answer probabilities", "") + " | order-averaged"
+    persona = original_config.get("persona")  # absent in runs from before --persona
     prompt = f"{original_config['prompt_style']}{original_config['shots'] or ''}"
+    prompt += f"_{persona}" if persona else ""
     output_dir = Path("outputs/project2/llm") / (
         f"{prompt}_order_averaged_{split}_{datetime.now().strftime('%Y%m%d-%H%M%S')}")
     output_dir.mkdir(parents=True, exist_ok=False)
     settings = {
         **{name: original_config[name] for name in SHARED_SETTINGS},
+        "persona": persona,
         "approach": "prompted LLM", "run_name": run_name,
         "method": ("average of P(hypothesis 1) and P(hypothesis 2) over dataset order and swapped "
                    "order; predicted: higher average; invalid if no order gives the digits 1/2, or on a tie"),

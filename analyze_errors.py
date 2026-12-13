@@ -53,10 +53,13 @@ def surface_cues(example: dict) -> dict[str, int | None]:
 
 
 def confidence(record: dict) -> float | None:
-    """Probability of the predicted hypothesis; LLM replies have none."""
-    if "probabilities" not in record:
-        return None
-    return max(record["probabilities"])
+    """Probability of the predicted hypothesis, or None if the record has no probabilities.
+
+    LLM replies have probabilities only from runs with --answer-logprobs, and not when no answer
+    digit was among the top alternatives.
+    """
+    probabilities = record.get("probabilities")
+    return max(probabilities) if probabilities else None
 
 
 def percent(part: int, whole: int) -> str:
@@ -133,10 +136,11 @@ def similarity_table(examples: list[dict], models: dict[str, list[dict]]) -> lis
 
 
 def confidence_table(records: list[dict]) -> list[dict]:
+    # Records without probabilities (LLM replies without answer digits) fall in no bin.
+    scored = [(confidence(r), r) for r in records if confidence(r) is not None]
     rows = []
     for low, high in zip(CONFIDENCE_BINS, CONFIDENCE_BINS[1:]):
-        members = [r for r in records
-                   if low <= confidence(r) < high or (high == 1.0 and confidence(r) == 1.0)]
+        members = [r for p, r in scored if low <= p < high or (high == 1.0 and p == 1.0)]
         correct = sum(r["predicted_label"] == r["label"] for r in members)
         rows.append({"bin": f"{low:.1f}-{high:.1f}", "examples": len(members),
                      "accuracy": correct / len(members) if members else None})
@@ -175,7 +179,7 @@ def select_examples(examples: list[dict], models: dict[str, list[dict]], per_gro
                 for group, members in groups.items()}
     for name, records in models.items():
         if "probabilities" in records[0]:
-            wrong = [i for i in indices if not correct[name][i]]
+            wrong = [i for i in indices if not correct[name][i] and confidence(records[i]) is not None]
             selected[f"most confident {name} errors"] = sorted(
                 wrong, key=lambda i: -confidence(records[i]))[:per_group]
     return selected

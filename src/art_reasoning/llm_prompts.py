@@ -11,6 +11,19 @@ SYSTEM_PROMPT = (
     "explains what happened in between. Answer with only the number 1 or 2."
 )
 QUESTION = "Which hypothesis better explains Observation 2? Answer with only 1 or 2."
+# Persona experiment (exploratory, after the test evaluation; 2026-12-13): one sentence placed
+# before SYSTEM_PROMPT. The neutral sentences add no role and show how much any one-sentence
+# change moves the answers; "child" checks whether the model reacts to a persona at all.
+PERSONAS = {
+    "neutral_task": "This is a text-based task.",
+    "neutral_english": "The text below is in English.",
+    "helpful_assistant": "You are a helpful assistant.",
+    "logic_expert": "You are a logic expert.",
+    "commonsense_expert": "You are an expert in commonsense reasoning.",
+    "detective": "You are a detective who reconstructs what happened from clues.",
+    "chef": "You are a chef.",
+    "child": "You are a five-year-old child.",
+}
 # The thinking model skipped its reasoning with a system prompt or an "answer with only"
 # rule (checked on training examples, 2026-11-28). It gets the task text in the user message
 # and a fixed final answer line instead.
@@ -60,19 +73,28 @@ def choose_demonstrations(train: Sequence[Mapping], shots: int, seed: int) -> li
     return chosen
 
 
+def system_prompt(persona: str | None = None) -> str:
+    """SYSTEM_PROMPT, preceded by the sentence of a persona from PERSONAS if one is given."""
+    return f"{PERSONAS[persona]} {SYSTEM_PROMPT}" if persona else SYSTEM_PROMPT
+
+
 def build_messages(
-    example: Mapping, demonstrations: Sequence[Mapping] = (), thinking: bool = False
+    example: Mapping, demonstrations: Sequence[Mapping] = (), thinking: bool = False,
+    persona: str | None = None,
 ) -> list[dict]:
-    """System prompt, optional demonstration turns with their gold answers, then the example.
+    """System prompt (with an optional persona), optional demonstration turns with their gold
+    answers, then the example.
 
     The thinking model gets a single user message (instructions and example), no system prompt.
     """
     if thinking:
         if demonstrations:
             raise ValueError("demonstrations without reasoning would teach the thinking model to skip it")
+        if persona:
+            raise ValueError("the thinking model gets no system prompt, so there is no place for a persona")
         content = THINKING_INSTRUCTIONS + "\n\n" + format_example(example, THINKING_QUESTION)
         return [{"role": "user", "content": content}]
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": system_prompt(persona)}]
     for demonstration in demonstrations:
         messages.append({"role": "user", "content": format_example(demonstration)})
         messages.append({"role": "assistant", "content": str(demonstration["label"])})

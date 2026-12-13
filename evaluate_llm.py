@@ -17,9 +17,9 @@ import wandb
 
 from src.art_reasoning.data import load_art_dataset
 from src.art_reasoning.llm_prompts import (
-    ANSWER_PATTERN, PROMPT_STYLES, QUESTION, SYSTEM_PROMPT,
+    ANSWER_PATTERN, PERSONAS, PROMPT_STYLES, QUESTION,
     THINKING_ANSWER_PATTERN, THINKING_END, THINKING_INSTRUCTIONS, THINKING_QUESTION,
-    build_messages, choose_demonstrations, parse_answer,
+    build_messages, choose_demonstrations, parse_answer, system_prompt,
 )
 from src.art_reasoning.tracking import TrackingConfig, run_details, start_run
 
@@ -99,7 +99,9 @@ def swap_hypotheses(example: dict) -> dict:
 def answer_probabilities(first_token_logprobs: list[dict] | None, swapped: bool) -> list[float] | None:
     """P(hypothesis 1), P(hypothesis 2) in dataset order, normalized over the digits 1 and 2.
 
-    Used as a confidence score only; the prediction is still the generated answer.
+    None if neither digit is among the top alternatives. In this script the prediction is still
+    the generated answer; combine_llm_orders.py averages these probabilities over both hypothesis
+    orders and predicts from the average.
     """
     digits = {}
     for alternative in first_token_logprobs or []:
@@ -212,6 +214,8 @@ def main() -> None:
                         help="Present hypothesis 2 first (analysis of position bias)")
     parser.add_argument("--answer-logprobs", type=int, metavar="K",
                         help="Also request the top K alternatives of the answer token (confidence)")
+    parser.add_argument("--persona", choices=sorted(PERSONAS),
+                        help="Put this persona sentence before the system prompt (persona experiment)")
     parser.add_argument("--max-tokens", type=int,
                         help="Output token limit; default 16, or 8192 for a -thinking model")
     parser.add_argument("--workers", type=int, default=4, help="Parallel API requests")
@@ -229,6 +233,8 @@ def main() -> None:
         args.max_tokens = 8192 if thinking else 16
     if thinking and args.answer_logprobs:
         parser.error("--answer-logprobs needs a non-thinking model: its first token is the answer")
+    if thinking and args.persona:
+        parser.error("--persona needs a non-thinking model: the thinking model gets no system prompt")
     if thinking and args.prompt == "few_shot":
         parser.error("the thinking model is evaluated zero-shot (demonstrations contain no reasoning)")
     if args.prompt == "few_shot" and (args.shots < 2 or args.shots % 2):
@@ -255,12 +261,14 @@ def main() -> None:
     prompt_label = f"few-shot {shots}" if shots else "zero-shot"
     model_label = args.model.split("/")[-1]
     run_name = f"LLM | {model_label} | {prompt_label} | {args.split}"
+    run_name += f" | persona {args.persona}" if args.persona else ""
     run_name += " | swapped order" if args.swap_hypotheses else ""
     run_name += " | answer probabilities" if args.answer_logprobs else ""
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output_dir = args.resume or args.output_dir or (
         Path("outputs/project2/llm")
         / (f"{args.prompt}{shots or ''}{'_thinking' if thinking else ''}"
+           f"{'_' + args.persona if args.persona else ''}"
            f"{'_swapped' if args.swap_hypotheses else ''}{'_logprobs' if args.answer_logprobs else ''}"
            f"_{args.split}_{timestamp}")
     )
@@ -274,7 +282,7 @@ def main() -> None:
         "split": args.split, "examples": len(examples), "limit": args.limit,
         "prompt_style": args.prompt, "shots": shots, "shot_seed": args.shot_seed if shots else None,
         "demonstration_indices": demonstration_indices,
-        "system_prompt": None if thinking else SYSTEM_PROMPT,
+        "system_prompt": None if thinking else system_prompt(args.persona),
         "instructions_in_user_message": THINKING_INSTRUCTIONS if thinking else None,
         "question": THINKING_QUESTION if thinking else QUESTION,
         "answer_pattern": (THINKING_ANSWER_PATTERN if thinking else ANSWER_PATTERN).pattern,
@@ -283,6 +291,7 @@ def main() -> None:
         # None for the standard runs, so runs from before these options can still be resumed.
         "hypothesis_order": "swapped" if args.swap_hypotheses else None,
         "answer_logprobs": args.answer_logprobs,
+        "persona": args.persona,
         "temperature": args.temperature, "max_tokens": args.max_tokens, "workers": args.workers,
         # A thinking reply near max_tokens takes about 2 minutes (about 70 tokens/s, 2026-12-03),
         # and a retry at temperature 0 repeats the same generation, so 120 s would always fail.
@@ -321,7 +330,7 @@ def main() -> None:
             futures = [
                 pool.submit(ask_model, args.base_url, key, settings,
                             build_messages(swap_hypotheses(example) if args.swap_hypotheses
-                                           else example, demonstrations, thinking))
+                                           else example, demonstrations, thinking, args.persona))
                 for example in pending
             ]
             try:
